@@ -1,0 +1,8 @@
+numpy
+scipy
+soundfile
+mido
+requests
+torch
+torchaudio
+beat_this @ https://github.com/CPJKU/beat_this/archive/main.zip

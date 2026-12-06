@@ -1,0 +1,170 @@
+"""Offline tests for the measure map, grid placement, MIDI and DTX writers, and hit detection.
+
+The DTX and MIDI checks read the written files back and recompute every note's time,
+so they test the files the game and REAPER will actually see."""
+import tempfile
+import unittest
+from fractions import Fraction
+from pathlib import Path
+
+import numpy as np
+import soundfile as sf
+
+import bars
+import chart
+import dtx_out
+import dtx_read
+import hits
+import midi_out
+from lanes import LANES
+
+
+def true_map(n_bars=12, start=1.3, bpm0=88.0, bpm1=92.0, short_bar=6):
+    """Downbeats/beats for a song that speeds up, with one 2-beat bar."""
+    beats, downs, t = [], [], start
+    for i in range(n_bars):
+        bpm = bpm0 + (bpm1 - bpm0) * i / (n_bars - 1)
+        n = 2 if i == short_bar else 4
+        downs.append(t)
+        for k in range(n):
+            beats.append(t); t += 60 / bpm
+    return np.array(beats), np.array(downs), t
+
+
+class MeasureMap(unittest.TestCase):
+    def test_bars_follow_downbeats_and_tempo(self):
+        beats, downs, end = true_map()
+        rng = np.random.default_rng(1)
+        tracked = beats + rng.normal(0, 0.012, len(beats))          # tracker jitter
+        tracked_downs = np.append(tracked[np.isin(beats, downs)], tracked[9])  # one spurious split
+        m = bars.build(tracked, tracked_downs, beats, np.ones(len(beats)), end + 0.5)
+        real = [b for b in m['bars'] if b['anchor'] != 'extrapolated']
+        self.assertEqual([b['beats'] for b in real], [4] * 6 + [2] + [4] * 4)
+        for b, d in zip(real, downs):
+            self.assertAlmostEqual(b['start'], d, delta=1e-9)       # locked onto the hit
+        self.assertAlmostEqual(real[0]['bpm'], 88.0, delta=0.01)
+        self.assertGreater(real[-1]['bpm'], 91.0)
+        self.assertGreaterEqual(m['bars'][-1]['end'], end + 0.5)    # covers the whole song
+        self.assertAlmostEqual(m['first_downbeat'], 1.3)
+
+    def test_duplicate_tracker_beat_removed(self):
+        self.assertEqual(bars.dedupe_beats([0, .5, 1.0, 1.1, 1.5, 2.0], []), [0, .5, 1.0, 1.5, 2.0])
+
+
+def simple_map(bpms=(90, 90, 100, 100), start=1.0, song=None):
+    bl, t = [], start
+    for i, bpm in enumerate(bpms, 1):
+        p = 60 / bpm
+        bl.append({'n': i, 'start': t, 'end': t + 4 * p, 'beats': 4, 'bpm': bpm,
+                   'beat_times': [t + k * p for k in range(4)], 'anchor': 'hit'})
+        t += 4 * p
+    return {'bars': bl, 'first_downbeat': start, 'song_seconds': song or t}
+
+
+class Grid(unittest.TestCase):
+    def test_sixteenths_triplets_pickup_and_wrap(self):
+        m = simple_map()
+        b1, b3 = m['bars'][0], m['bars'][2]
+        p1, p3 = 60 / 90, 60 / 100
+        want = [  # (seconds, expected bar, expected q, lane)
+            (b1['start'] + 0.25 * p1 + 0.009, 1, Fraction(1, 4), 'HH'),     # 16th, late
+            (b1['start'] + (1 + 1 / 3) * p1 - 0.008, 1, Fraction(4, 3), 'SD'),  # triplet, early
+            (b1['start'] + (1 + 2 / 3) * p1 + 0.004, 1, Fraction(5, 3), 'SD'),
+            (b3['start'] - 0.006, 3, Fraction(0), 'BD'),                       # early downbeat -> next bar
+            (b3['start'] + 2.5 * p3, 3, Fraction(5, 2), 'BD'),
+            (1.0 - p1 / 2, 0, None, 'SD'),                                     # pickup 8th before bar 1
+        ]
+        hs = [{'t': t, 'lane': l, 'vel': 100} for t, _, _, l in want]
+        notes, stats = chart.quantize(hs, m)
+        got = {(n['bar'], n['lane'], n['t_raw']): n for n in notes}
+        for t, bar, q, lane in want:
+            n = got[(bar, lane, t)]
+            if q is not None:
+                self.assertEqual(n['q'], q, (t, n))
+            self.assertLess(abs(n['t_chart'] - t), 0.0101)
+        self.assertLess(stats['grid_error_ms']['max'], 10.1)
+
+
+class Writers(unittest.TestCase):
+    def setUp(self):
+        self.m = simple_map(bpms=(88.2, 89.7, 87.4, 91.1), start=1.347)
+        hs = []
+        for b in self.m['bars']:
+            p = (b['end'] - b['start']) / 4
+            for k in range(8):
+                hs.append({'t': b['start'] + k * p / 2, 'lane': 'HH', 'vel': 60 + 8 * k})
+            hs += [{'t': b['start'], 'lane': 'BD', 'vel': 120}, {'t': b['start'] + p, 'lane': 'SD', 'vel': 110},
+                   {'t': b['start'] + 3 * p + p / 3, 'lane': 'FT', 'vel': 90}]
+        hs.append({'t': 1.347 - (60 / 88.2) / 2, 'lane': 'SD', 'vel': 70})   # pickup
+        self.notes, _ = chart.quantize(hs, self.m)
+
+    def test_dtx_times_match_chart(self):
+        with tempfile.TemporaryDirectory() as d:
+            text, M, _ = dtx_out.render(self.notes, self.m, 'T', 'A', 50)
+            p = Path(d) / 'mstr.dtx'; p.write_text(text, encoding='utf-8')
+            chips, bgm = dtx_read.chips(p)
+            self.assertAlmostEqual(bgm, M[0]['dur'], delta=1e-3)          # silence measure before backing
+            lane_ch = {v['ch'] for v in LANES.values()}
+            played = [s - bgm for s, _, ch, _ in chips if ch in lane_ch]
+            self.assertEqual(len(played), len(self.notes))
+            for got, n in zip(sorted(played), sorted(x['t_chart'] for x in self.notes)):
+                self.assertAlmostEqual(got, n, delta=0.0015)
+            self.assertIn('#00002: ', text)                                # lead-in bar length
+            self.assertEqual(sum(1 for l in text.splitlines() if l[4:6] == '08' and l.startswith('#0')), len(M))
+
+    def test_midi_times_match_chart(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = midi_out.write(self.notes, self.m, Path(d) / 'drums.mid')
+            got = sorted(t for t, _ in midi_out.note_times(p))
+            for g, n in zip(got, sorted(x['t_chart'] for x in self.notes)):
+                self.assertAlmostEqual(g, n, delta=0.001)
+            import mido
+            names = [t.name for t in mido.MidiFile(p).tracks]
+            self.assertEqual(names[0], 'Tempo map')
+            self.assertTrue(any('(FT)' in n for n in names))
+
+    def test_set_def_is_utf16_bom(self):
+        with tempfile.TemporaryDirectory() as d:
+            dtx_out.write_set_def(Path(d), 'Title')
+            raw = (Path(d) / 'set.def').read_bytes()
+            self.assertTrue(raw.startswith(b'\xff\xfe'))
+            self.assertIn('#L1FILE mstr.dtx', raw[2:].decode('utf-16-le'))
+
+
+def decay(sr, f, secs, tau, noise=False, rng=np.random.default_rng(0)):
+    t = np.arange(int(sr * secs)) / sr
+    src = rng.normal(0, 1, len(t)) if noise else np.sin(2 * np.pi * f * t)
+    return (src * np.exp(-t / tau)).astype(np.float32)
+
+
+class Hits(unittest.TestCase):
+    def test_lanes_from_stems(self):
+        sr = 44100
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            n = sr * 8
+            toms, hh, kick, snare = (np.zeros(n, np.float32) for _ in range(4))
+            for i, f in enumerate([220, 220, 150, 150, 95, 95]):
+                a = int(sr * (0.5 + i * 0.6)); toms[a:a + int(sr * .4)] += .6 * decay(sr, f, .4, .12)
+            for i in range(8):
+                a = int(sr * (0.5 + i * 0.4)); tau = .25 if i % 4 == 3 else .015
+                hh[a:a + int(sr * .35)] += .3 * decay(sr, 0, .35, tau, noise=True)
+            for i in range(6):
+                a = int(sr * (1 + i * 1.0)); kick[a:a + int(sr * .3)] += .9 * decay(sr, 60, .3, .08)
+                snare[a:a + int(sr * .3)] += .01 * decay(sr, 60, .3, .08)          # bleed
+            a = int(sr * 6.5); snare[a:a + int(sr * .2)] += .5 * decay(sr, 0, .2, .05, noise=True)  # one real snare
+            for name, x in [('toms', toms), ('hh', hh), ('kick', kick), ('snare', snare)]:
+                sf.write(d / f'{name}.ogg', x, sr, format='OGG', subtype='VORBIS')
+            got, stats = hits.detect(d)
+        lanes = [h['lane'] for h in sorted(got, key=lambda h: h['t']) if h['stem'] == 'toms']
+        self.assertEqual(lanes, ['HT', 'HT', 'LT', 'LT', 'FT', 'FT'])
+        hhl = [h['lane'] for h in sorted(got, key=lambda h: h['t']) if h['stem'] == 'hh']
+        self.assertEqual(hhl, ['HH', 'HH', 'HH', 'HHO'] * 2)
+        self.assertEqual(sum(h['lane'] == 'BD' for h in got), 6)
+        snares = [h for h in got if h['lane'] == 'SD']
+        self.assertEqual(len(snares), 1, snares)
+        self.assertAlmostEqual(snares[0]['t'], 6.5, delta=0.01)
+
+
+if __name__ == '__main__':
+    unittest.main()

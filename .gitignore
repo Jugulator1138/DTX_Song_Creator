@@ -1,0 +1,17 @@
+# per-song work: audio, stems, analysis, MVSEP job manifests (contain job hashes)
+jobs/
+_superseded/
+mvsep.json
+*.ogg
+*.wav
+*.flac
+*.mp3
+*.mid
+*.part
+.mvsep.lock
+
+.venv/
+__pycache__/
+*.pyc
+.hermes/
+.env
