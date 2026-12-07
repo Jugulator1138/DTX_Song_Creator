@@ -46,9 +46,25 @@ def save(path, state):
     tmp.replace(path)
 
 
+def saved_windows_key():
+    """MVSEP_API_KEY from the Windows user environment (registry), for processes started
+    before the variable was set; they don't inherit it."""
+    if sys.platform != 'win32':
+        return None
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, 'Environment') as k:
+            value, _ = winreg.QueryValueEx(k, 'MVSEP_API_KEY')
+        return value if isinstance(value, str) else None
+    except OSError:
+        return None
+
+
 def resolve_key(api_key=None):
-    value = api_key or os.getenv('MVSEP_API_KEY')
+    value = api_key or os.getenv('MVSEP_API_KEY') or saved_windows_key()
     if not value and sys.stdin is not None and sys.stdin.isatty():
+        print('No MVSEP key is saved. Paste it below and press Enter (nothing shows while you paste).',
+              file=sys.stderr, flush=True)
         value = getpass.getpass('MVSEP API key: ')
     if not value or not value.strip():
         raise ValueError('No MVSEP API key: pass api_key, set MVSEP_API_KEY, or run interactively.')

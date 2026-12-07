@@ -341,3 +341,13 @@ class WorkflowTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class WindowsSavedKey(unittest.TestCase):
+    def test_key_read_from_user_environment_when_process_env_lacks_it(self):
+        with patch.dict('os.environ', {}, clear=False):
+            import os
+            os.environ.pop('MVSEP_API_KEY', None)
+            with patch.object(jobs, 'saved_windows_key', return_value=' saved-key '), \
+                 patch.object(jobs.getpass, 'getpass', side_effect=AssertionError('prompted')):
+                self.assertEqual(jobs.resolve_key(), 'saved-key')
