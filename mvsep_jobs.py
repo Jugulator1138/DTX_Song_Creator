@@ -84,13 +84,40 @@ def check_http(r):
         raise ValueError(f'MVSEP HTTP {r.status_code}')
 
 
+UPLOAD_DEADLINE = 900  # seconds for the whole create request (upload + reply)
+
+
+def with_deadline(fn, seconds):
+    """Run fn in a worker thread; raise TimeoutError if it hasn't finished in time.
+    requests' timeout is per socket operation, so a slow-trickling upload can otherwise
+    block forever. An abandoned upload is resolved through account history."""
+    import threading
+    box = {}
+
+    def work():
+        try:
+            box['value'] = fn()
+        except BaseException as exc:  # handed to the caller below
+            box['error'] = exc
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    t.join(seconds)
+    if t.is_alive():
+        raise TimeoutError(f'no reply within {seconds} s')
+    if 'error' in box:
+        raise box['error']
+    return box['value']
+
+
 def create(upload, filename, model, token):
-    with upload.open('rb') as f, requests.post(
-            BASE+'create', files={'audiofile': (filename, f, 'audio/ogg')},
-            data=dict(model, api_token=token, is_demo='0', output_format=OUTPUT_FORMAT),
-            timeout=(15, 300), allow_redirects=False) as r:
-        check_http(r)
-        body = r.json()
+    def post():
+        with upload.open('rb') as f, requests.post(
+                BASE+'create', files={'audiofile': (filename, f, 'audio/ogg')},
+                data=dict(model, api_token=token, is_demo='0', output_format=OUTPUT_FORMAT),
+                timeout=(15, 300), allow_redirects=False) as r:
+            check_http(r)
+            return r.json()
+    body = with_deadline(post, UPLOAD_DEADLINE)
     data = body.get('data') if isinstance(body, dict) and body.get('success') is True else None
     job = data.get('hash') if isinstance(data, dict) else None
     if not isinstance(job, str) or not job.strip():

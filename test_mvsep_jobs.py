@@ -344,6 +344,19 @@ if __name__ == '__main__':
 
 
 class WindowsSavedKey(unittest.TestCase):
+    def test_hung_upload_is_abandoned_after_deadline(self):
+        import threading, time
+        release = threading.Event()
+        start = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            jobs.with_deadline(lambda: release.wait(30), 0.2)
+        release.set()
+        self.assertLess(time.monotonic() - start, 5)
+        self.assertTrue(issubclass(TimeoutError, OSError))  # caught by the upload-recovery handler
+        self.assertEqual(jobs.with_deadline(lambda: 7, 1), 7)
+        with self.assertRaises(KeyError):
+            jobs.with_deadline(lambda: {}['x'], 1)
+
     def test_key_read_from_user_environment_when_process_env_lacks_it(self):
         with patch.dict('os.environ', {}, clear=False):
             import os
