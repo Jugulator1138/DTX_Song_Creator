@@ -78,9 +78,6 @@ def detect(stems_dir: Path, open_threshold=0.25):
         t, s = audio.onsets(x, sr, min_gap=gap)
         for ti, si in zip(t, s):
             level = _peak(x, sr, ti)
-            before = float(np.abs(x[max(0, int((ti - 0.05) * sr)):max(0, int((ti - 0.004) * sr))]).max(initial=0.0))
-            if level < 1.4 * before:   # not a new attack (decay tail, offset click, ringing)
-                continue
             raw.append({'t': float(ti), 'stem': stem, 'lane': lane, 'strength': float(si), 'level': level})
     stats = {'detected': {}, 'dropped_quiet': {}, 'dropped_bleed': {}}
     ref = {}

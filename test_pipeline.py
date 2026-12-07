@@ -166,5 +166,68 @@ class Hits(unittest.TestCase):
         self.assertAlmostEqual(snares[0]['t'], 6.5, delta=0.01)
 
 
+SAMPLES = Path(__file__).resolve().parent.parent / 'DTXMania Song Buider' / 'instructions' / 'Metal Template' / 'Metal Template'
+
+
+@unittest.skipUnless(SAMPLES.is_dir(), 'Metal Template samples not installed')
+class RealKitSamples(unittest.TestCase):
+    """Stems rendered from real drum samples at known times. Every lane is matched one-to-one:
+    misses, extras and timing error are checked separately."""
+
+    def test_per_lane_hits_from_real_samples(self):
+        rng = np.random.default_rng(7)
+        bpm, sr, start = 100.0, 44100, 1.237           # non-zero, off-grid start
+        beat = 60 / bpm
+        plan = {'kick': [], 'snare': [], 'hh': [], 'crash': []}
+        for bar in range(16):
+            t0 = start + bar * 4 * beat
+            plan['kick'] += [t0, t0 + 2 * beat, t0 + 2.5 * beat]
+            if bar % 4 == 3:
+                plan['kick'].append(t0 + 2.75 * beat)    # 16th double kick
+            plan['snare'] += [t0 + beat, t0 + 3 * beat]
+            if bar % 2:
+                plan['snare'].append(t0 + 3.75 * beat)   # ghost note
+            plan['hh'] += [t0 + k * beat / 2 for k in range(8)]
+            if bar % 4 == 0:
+                plan['crash'].append(t0)                 # crash with kick, ringing over the hats
+        files = {'kick': ('036_kick_.ogg', 1.0), 'snare': ('040_snare_s_.ogg', 1.0),
+                 'hh': ('HiHat_Custom_Closed.wav', 1.0), 'crash': ('057_rc_crash_.ogg', 1.0)}
+        n = int((start + 16 * 4 * beat + 3) * sr)
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            for stem, times in plan.items():
+                smp, ssr = sf.read(SAMPLES / files[stem][0], dtype='float32', always_2d=True)
+                smp = smp.mean(axis=1)
+                if ssr != sr:
+                    smp = np.interp(np.arange(0, len(smp), ssr / sr), np.arange(len(smp)), smp).astype(np.float32)
+                lead = int(np.argmax(np.abs(smp) > 0.05 * np.abs(smp).max()))   # sample's own silence
+                out = np.zeros(n, np.float32)
+                for t in times:
+                    gain = 0.25 if stem == 'snare' and abs(((t - start) / beat) % 4 - 3.75) < 1e-6 else rng.uniform(.7, 1)
+                    a = int(round(t * sr)) - lead
+                    out[a:a + len(smp)] += gain * smp[:n - a]
+                out += rng.normal(0, 1e-4, n).astype(np.float32)   # noise floor
+                with sf.SoundFile(d / f'{stem}.ogg', 'w', sr, 1, format='OGG', subtype='VORBIS') as f:
+                    for i in range(0, n, 32768):                   # chunked: one-shot Vorbis writes can crash
+                        f.write(out[i:i + 32768])
+            got, _ = hits.detect(d)
+        lane_of = {'kick': ('BD',), 'snare': ('SD',), 'hh': ('HH', 'HHO'), 'crash': ('CY',)}
+        for stem, times in plan.items():
+            det = sorted(h['t'] for h in got if h['stem'] == stem)
+            used, errs, missed = set(), [], 0
+            for t in times:
+                j = min((i for i in range(len(det)) if i not in used), key=lambda i: abs(det[i] - t), default=None)
+                if j is None or abs(det[j] - t) > 0.015:
+                    missed += 1
+                else:
+                    used.add(j); errs.append(abs(det[j] - t) * 1000)
+            extra = len(det) - len(used)
+            with self.subTest(stem=stem):
+                self.assertEqual(missed, 0, f'{stem}: missed {missed} of {len(times)}')
+                self.assertEqual(extra, 0, f'{stem}: {extra} extra hits')
+                self.assertLess(max(errs), 5.0, f'{stem}: worst timing error {max(errs):.1f} ms')
+        self.assertTrue(all(h['lane'] in lane_of[h['stem']] for h in got))
+
+
 if __name__ == '__main__':
     unittest.main()
