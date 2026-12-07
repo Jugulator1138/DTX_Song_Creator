@@ -357,6 +357,34 @@ class WindowsSavedKey(unittest.TestCase):
         with self.assertRaises(KeyError):
             jobs.with_deadline(lambda: {}['x'], 1)
 
+    def test_undocumented_status_keeps_polling_but_failure_stops(self):
+        replies = iter([{'success': True, 'status': 'converting'}, {'success': True, 'status': 'converting'},
+                        {'success': True, 'status': 'done', 'data': {'files': ['x']}}])
+        def fake_get(*a, **k):
+            r = MagicMock(status_code=200); r.json.return_value = next(replies)
+            r.__enter__ = lambda s: s; r.__exit__ = lambda *x: False
+            return r
+        logs = []
+        with patch.object(jobs.requests, 'get', side_effect=fake_get):
+            self.assertEqual(jobs.poll('h', 'Pass 1', lambda s: None, logs.append), ['x'])
+        self.assertEqual(logs, ['Pass 1: converting'])
+        for bad in ({'success': True, 'status': 'failed'}, {'success': False, 'status': 'not_found'}):
+            def fake_bad(*a, b=bad, **k):
+                r = MagicMock(status_code=200); r.json.return_value = b
+                r.__enter__ = lambda s: s; r.__exit__ = lambda *x: False
+                return r
+            with patch.object(jobs.requests, 'get', side_effect=fake_bad), self.assertRaises(ValueError):
+                jobs.poll('h', 'Pass 1', lambda s: None, logs.append)
+
+    def test_poll_gives_up_after_deadline_without_resubmitting(self):
+        def fake_get(*a, **k):
+            r = MagicMock(status_code=200); r.json.return_value = {'success': True, 'status': 'waiting'}
+            r.__enter__ = lambda s: s; r.__exit__ = lambda *x: False
+            return r
+        with patch.object(jobs.requests, 'get', side_effect=fake_get), self.assertRaises(ValueError) as e:
+            jobs.poll('h', 'Pass 1', lambda s: None, lambda m: None, deadline=60)
+        self.assertIn('not resubmitted', str(e.exception))
+
     def test_no_key_and_no_visible_console_fails_fast(self):
         with patch.dict('os.environ', {}, clear=False):
             import os

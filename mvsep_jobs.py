@@ -29,7 +29,6 @@ POLL_SECONDS = 15
 HISTORY_WAIT = 20
 HISTORY_RECHECKS = 2
 MAX_UPLOADS_PER_RUN = 2
-PENDING = ('waiting', 'processing', 'distributing', 'merging')
 
 
 def digest(path):
@@ -208,19 +207,31 @@ def ensure_job(index, upload, filename_base, state, statefile, token, sleep, log
         save(statefile, state)
 
 
-def poll(job, label, sleep, log):
+POLL_DEADLINE = 4 * 3600  # seconds; a job still unfinished after this is reported, not resubmitted
+FINAL_FAILURES = ('failed', 'not_found')
+
+
+def poll(job, label, sleep, log, deadline=POLL_DEADLINE):
+    """Wait for a job. Only 'failed'/'not_found' (or success=false) end it; any other status
+    MVSEP reports, documented or not (e.g. 'converting'), is treated as still working."""
+    waited, last = 0, None
     while True:
         with requests.get(BASE+'get', params={'hash': job}, timeout=(15, 60), allow_redirects=False) as r:
             check_http(r)
             body = r.json()
         status = body.get('status')
-        if body.get('success') is True:
-            if status == 'done':
-                return body['data']['files']
-            if status in PENDING:
+        if body.get('success') is True and status == 'done':
+            return body['data']['files']
+        if body.get('success') is True and status not in FINAL_FAILURES:
+            if waited >= deadline:
+                raise ValueError(f'{label}: MVSEP job still {status!r} after {deadline // 3600} h. It was not '
+                                 'resubmitted; rerun later to keep waiting on the same job.')
+            if status != last:
                 log(f'{label}: {status}')
-                sleep(POLL_SECONDS)
-                continue
+                last = status
+            sleep(POLL_SECONDS)
+            waited += POLL_SECONDS
+            continue
         raise ValueError(f'{label}: MVSEP job did not complete (status: {status!r}). Not resubmitting '
                          'automatically (it costs credits); start over in a new directory if needed.')
 
