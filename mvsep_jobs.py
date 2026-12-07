@@ -62,7 +62,8 @@ def saved_windows_key():
 
 def resolve_key(api_key=None):
     value = api_key or os.getenv('MVSEP_API_KEY') or saved_windows_key()
-    if not value and sys.stdin is not None and sys.stdin.isatty():
+    if not value and sys.stdin is not None and sys.stdin.isatty() \
+            and sys.stdout is not None and sys.stdout.isatty():
         print('No MVSEP key is saved. Paste it below and press Enter (nothing shows while you paste).',
               file=sys.stderr, flush=True)
         value = getpass.getpass('MVSEP API key: ')
@@ -179,13 +180,14 @@ def ensure_job(index, upload, filename_base, state, statefile, token, sleep, log
             if uploads >= MAX_UPLOADS_PER_RUN:
                 raise ValueError(f'{label}: MVSEP did not accept {uploads} uploads; rerun later to retry.')
             uploads += 1
+            key = token()  # resolve before marking SUBMITTING: no key -> nothing pending, nothing sent
             pending = {'state': 'SUBMITTING', 'nonce': new_nonce(), 'sep_type': MODELS[index]['sep_type']}
             state['jobs'][index] = pending
             save(statefile, state)
             filename = f'{filename_base}-{pending["nonce"]}.ogg'
             log(f'{label}: uploading {upload.name} as {filename}')
             try:
-                job = create(upload, filename, MODELS[index], token())
+                job = create(upload, filename, MODELS[index], key)
             except (requests.RequestException, OSError, ValueError) as exc:
                 log(f'{label}: upload not acknowledged ({type(exc).__name__}); checking MVSEP history.')
             else:

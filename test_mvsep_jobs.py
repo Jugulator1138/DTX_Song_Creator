@@ -357,6 +357,18 @@ class WindowsSavedKey(unittest.TestCase):
         with self.assertRaises(KeyError):
             jobs.with_deadline(lambda: {}['x'], 1)
 
+    def test_no_key_and_no_visible_console_fails_fast(self):
+        with patch.dict('os.environ', {}, clear=False):
+            import os
+            os.environ.pop('MVSEP_API_KEY', None)
+            stdin, stdout = MagicMock(), MagicMock()
+            stdin.isatty.return_value, stdout.isatty.return_value = True, False  # output piped/hidden
+            with patch.object(jobs, 'saved_windows_key', return_value=None), \
+                 patch.object(jobs.sys, 'stdin', stdin), patch.object(jobs.sys, 'stdout', stdout), \
+                 patch.object(jobs.getpass, 'getpass', side_effect=AssertionError('hidden prompt')):
+                with self.assertRaises(ValueError):
+                    jobs.resolve_key()
+
     def test_key_read_from_user_environment_when_process_env_lacks_it(self):
         with patch.dict('os.environ', {}, clear=False):
             import os
