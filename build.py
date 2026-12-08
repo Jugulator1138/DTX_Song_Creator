@@ -177,8 +177,12 @@ def run(src: Path, artist=None, title=None, stems_arg=None, out_root=DTXFILES, l
     log('Tracking beats and downbeats (cached after the first run)...')
     tracked = bars.track(master, an / 'beats.json')
     beat_act, down_act = grid.activations(master, an / 'activations.npz')
-    x, sr = audio.load_mono(stems / 'drums.ogg')
-    on_t, on_s = audio.onsets(x, sr, min_gap=0.03)
+    # Hits found on the individual kit stems: in dense passages these are far more complete
+    # than onsets re-detected on the combined drum stem (which merges close kick/snare/cymbal hits).
+    on_t = np.array([h['t'] for h in hs])
+    on_s = np.array([h['strength'] for h in hs])
+    order = np.argsort(on_t)
+    on_t, on_s = on_t[order], on_s[order]
     steady = grid.steady_grid(tracked['beats'], tracked['downbeats'], beat_act, down_act, on_t, on_s)
     (an / 'grid.json').write_text(json.dumps(steady, indent=1))
     reviewed = an / 'bars.reviewed.json'
