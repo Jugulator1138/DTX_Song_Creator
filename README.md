@@ -13,6 +13,10 @@ song (wav/flac/mp3/...)
   -> drums.mid + DTX song folder      mstr.dtx, set.def, bgm.ogg, pre.ogg, samples (all Ogg)
 ```
 
+## Input
+
+A song file, or a folder holding a drum track plus a drumless mix (e.g. `drums.wav` + `no_drums.wav`, any depth). With the folder, MVSEP only runs DrumSep (one job) and the master is the two tracks summed.
+
 ## Use
 
 Drag a song onto `SongToDTX.cmd`, or:
@@ -44,7 +48,8 @@ To fix a bar line by hand, copy `analysis\bars.json` to `analysis\bars.reviewed.
 | `mvsep_jobs.py` | two-pass MVSEP separation, Ogg output, automatic recovery of unacknowledged uploads ([MVSEP.md](MVSEP.md)) |
 | `audio.py` | Ogg conversion, onset detection |
 | `hits.py` | per-stem hits, bleed removal, tom and hi-hat lane splitting |
-| `bars.py` | beat/downbeat tracking ([Beat This](https://github.com/CPJKU/beat_this)) and the per-bar tempo map |
+| `grid.py` | steady beat grid: one tempo octave, drums choose the beat side, bar counting |
+| `bars.py` | [Beat This](https://github.com/CPJKU/beat_this) tracking, locking beats to hits, the per-bar tempo map |
 | `chart.py` | grid placement inside each bar |
 | `midi_out.py` | type-1 MIDI: tempo track + one track per lane |
 | `dtx_out.py` / `dtx_read.py` | DTX writer and an independent reader used to verify note timing |

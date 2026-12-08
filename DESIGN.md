@@ -16,7 +16,7 @@
 | master | `master.ogg` | ffmpeg; only re-made if the source changes |
 | separate | `stems/drums.ogg`, `backing.ogg`, `kick/snare/toms/hh/ride/crash.ogg` | MVSEP: MVSep Drums, then DrumSep 6-stem; FLAC from MVSEP converted to Ogg; automatic recovery via account history |
 | hits | `analysis/hits.json` | onsets per stem, bleed filtering, lane split (toms -> HT/LT/FT by pitch, hi-hat -> closed/open by decay), velocity |
-| beats | `analysis/beats.json` | *Beat This* (CPJKU, 2024) beat + downbeat tracker on the full mix |
+| beats | `analysis/beats.json`, `activations.npz`, `grid.json` | *Beat This* (CPJKU, 2024) beat/downbeat probabilities on the full mix. `grid.py` picks the song's main beat length (by time covered), then a DP beat tracker follows tracker + drum hits with each beat within -15%/+18% of the ~8-bar local beat. No half/double-time switching; dotted or triplet accent passages don't bend the tempo; in double-time feels the drums decide which half-beat is the beat. Bars are counted with a Viterbi pass (odd-length bars only on clear evidence). |
 | bars | `analysis/bars.json` | downbeats -> bars; anchors refined against drum onsets; bars extrapolated to cover the whole song; `bars.reviewed.json` overrides if present |
 | chart | `analysis/chart.json`, `drums.mid` | quantized notes; MIDI type 1: tempo/meter track + one track per lane |
 | package | `DTXFiles/SongToDTX/<Artist> - <Title>/` | `mstr.dtx`, `set.def`, `bgm.ogg`, `pre.ogg`, drum samples (all Ogg) |

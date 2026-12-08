@@ -21,6 +21,7 @@ import bars
 import chart
 import dtx_out
 import dtx_read
+import grid
 import hits
 import midi_out
 from lanes import LANES
@@ -147,14 +148,17 @@ def run(src: Path, artist=None, title=None, stems_arg=None, out_root=DTXFILES, l
 
     log('Tracking beats and downbeats (cached after the first run)...')
     tracked = bars.track(master, an / 'beats.json')
+    beat_act, down_act = grid.activations(master, an / 'activations.npz')
     x, sr = audio.load_mono(stems / 'drums.ogg')
     on_t, on_s = audio.onsets(x, sr, min_gap=0.03)
+    steady = grid.steady_grid(tracked['beats'], tracked['downbeats'], beat_act, down_act, on_t, on_s)
+    (an / 'grid.json').write_text(json.dumps(steady, indent=1))
     reviewed = an / 'bars.reviewed.json'
     if reviewed.exists():
         barmap = json.loads(reviewed.read_text())
         log('Using your reviewed measure map: analysis/bars.reviewed.json')
     else:
-        barmap = bars.build(tracked['beats'], tracked['downbeats'], on_t, on_s, song_s)
+        barmap = bars.build(steady['beats'], steady['downbeats'], on_t, on_s, song_s)
         (an / 'bars.json').write_text(json.dumps(barmap, indent=1))
 
     notes, chart_stats = chart.quantize(hs, barmap)
