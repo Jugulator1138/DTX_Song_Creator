@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import secrets
 import string
 import subprocess
@@ -304,7 +305,7 @@ def fetch_ogg(url, out, stem):
             path.unlink(missing_ok=True)
 
 
-def run(song, out, token, log, sleep):
+def run(song, out, token, log, sleep, provided=None):
     statefile = out / 'mvsep.json'
     identity = digest(song)
     if statefile.exists():
@@ -315,6 +316,14 @@ def run(song, out, token, log, sleep):
         if any(p.name != '.mvsep.lock' for p in out.iterdir()):
             raise ValueError('New job requires an empty output directory.')
         state = {'version': VERSION, 'song_sha256': identity, 'jobs': [None, None], 'files': {}}
+        if provided:
+            # stems the user already has (e.g. drums + drumless mix): copy in, record, skip their pass
+            for stem, src in sorted(provided.items()):
+                if stem not in STEMS[0]:
+                    raise ValueError(f'Only {"/".join(STEMS[0])} can be supplied, not {stem!r}.')
+                shutil.copyfile(src, out / f'{stem}.ogg')
+                state['files'][stem] = digest(out / f'{stem}.ogg')
+            state['provided'] = sorted(provided)
         save(statefile, state)
     base = slug(song.stem)
     for i, stems in enumerate(STEMS):
@@ -339,8 +348,10 @@ def run(song, out, token, log, sleep):
     return {stem: out/(stem+'.ogg') for stems in STEMS for stem in stems}
 
 
-def separate(song_ogg: Path, stems_dir: Path, api_key: str | None = None, log=print) -> dict[str, Path]:
-    """Run or resume both MVSEP passes; returns {stem_name: path_to_ogg}."""
+def separate(song_ogg: Path, stems_dir: Path, api_key: str | None = None, log=print,
+             provided: dict | None = None) -> dict[str, Path]:
+    """Run or resume both MVSEP passes; returns {stem_name: path_to_ogg}.
+    provided={'drums': path, 'backing': path} supplies pass 1's results (only DrumSep runs)."""
     song_ogg, stems_dir = Path(song_ogg), Path(stems_dir)
     if not song_ogg.is_file():
         raise FileNotFoundError(f'Input not found: {song_ogg}')
@@ -360,7 +371,7 @@ def separate(song_ogg: Path, stems_dir: Path, api_key: str | None = None, log=pr
         return cached[0]
 
     try:
-        result = run(song_ogg, stems_dir, token, log, time.sleep)
+        result = run(song_ogg, stems_dir, token, log, time.sleep, provided)
     finally:
         lock.unlink(missing_ok=True)
     log(f'Stems ready: {stems_dir}')

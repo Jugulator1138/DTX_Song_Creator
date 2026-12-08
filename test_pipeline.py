@@ -229,5 +229,41 @@ class RealKitSamples(unittest.TestCase):
         self.assertTrue(all(h['lane'] in lane_of[h['stem']] for h in got))
 
 
+class Inputs(unittest.TestCase):
+    def make(self, root, names):
+        for n in names:
+            p = root / n
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b'x')
+
+    def test_folder_with_drums_and_drumless_mix(self):
+        import build
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / 'Refused - New Noise'
+            self.make(root, ['Refused  New Noise/drums.wav', 'Refused  New Noise/no_drums.wav',
+                             'Refused  New Noise/peaks/drums.wav.reapeaks', 'Refused  New Noise.zip'])
+            kind, parts = build.find_parts(root)
+            self.assertEqual(kind, 'parts')
+            self.assertEqual(parts['drums'].name, 'drums.wav')
+            self.assertEqual(parts['backing'].name, 'no_drums.wav')
+            self.assertEqual(build.names(root), ('Refused', 'New Noise'))
+
+    def test_other_naming_and_single_song_folder(self):
+        import build
+        with tempfile.TemporaryDirectory() as d:
+            a = Path(d) / 'a'
+            self.make(a, ['Song (Drums).flac', 'Song - Drumless.mp3'])
+            kind, parts = build.find_parts(a)
+            self.assertEqual((kind, parts['drums'].name, parts['backing'].name),
+                             ('parts', 'Song (Drums).flac', 'Song - Drumless.mp3'))
+            b = Path(d) / 'b'
+            self.make(b, ['01 - Full Mix.wav'])
+            self.assertEqual(build.find_parts(b)[0], 'song')
+            c = Path(d) / 'c'
+            self.make(c, ['one.wav', 'two.wav'])
+            with self.assertRaises(SystemExit):
+                build.find_parts(c)
+
+
 if __name__ == '__main__':
     unittest.main()

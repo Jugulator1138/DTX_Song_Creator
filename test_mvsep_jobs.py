@@ -176,6 +176,21 @@ class WorkflowTest(unittest.TestCase):
         self.assertFalse(list(self.root.rglob('*.wav')))
 
     # ---- tests -------------------------------------------------------
+    def test_supplied_drums_and_backing_skip_pass_one(self):
+        supplied = {}
+        for stem in ('drums', 'backing'):
+            p = self.root / f'given_{stem}.ogg'
+            sf.write(str(p), np.zeros(FRAMES[stem], dtype='float32'), 44100, format='OGG', subtype='VORBIS')
+            supplied[stem] = p
+        result = jobs.separate(self.song, self.out, provided=supplied, log=lambda m: None)
+        self.assertEqual([p['sep_type'] for p in self.posts], ['37'])           # DrumSep only
+        self.assertEqual(self.posts[0]['body'], supplied['drums'].read_bytes())
+        self.assertEqual((self.out / 'backing.ogg').read_bytes(), supplied['backing'].read_bytes())
+        self.assertEqual(sorted(result), sorted(STEMS))
+        self.assertEqual(self.manifest()['provided'], ['backing', 'drums'])
+        jobs.separate(self.song, self.out, provided=supplied, log=lambda m: None)  # rerun: nothing new
+        self.assertEqual(len(self.posts), 1)
+
     def test_two_pass_keeps_only_ogg_and_uploads_drums_ogg(self):
         commands = []
         real_run = subprocess.run

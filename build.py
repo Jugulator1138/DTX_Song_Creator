@@ -10,6 +10,7 @@ import argparse
 import hashlib
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -36,10 +37,40 @@ def sha(path: Path) -> str:
         return hashlib.file_digest(f, 'sha256').hexdigest()
 
 
+AUDIO = {'.wav', '.flac', '.mp3', '.ogg', '.m4a', '.aif', '.aiff', '.opus'}
+BACKING_WORDS = re.compile(r'(no|without|minus|sans)\s*drums?|drum\s*less|backing|instrumental|accompaniment|\bother\b')
+DRUM_WORDS = re.compile(r'drums?\b')
+
+
+def find_parts(src: Path):
+    """('song', path) for one song file; ('parts', {'drums','backing'}) for a folder holding a
+    drum track and a drumless mix (any depth; Reaper peak files and archives are ignored)."""
+    src = Path(src)
+    if src.is_file():
+        return 'song', src
+    files = sorted(p for p in src.rglob('*') if p.is_file() and p.suffix.lower() in AUDIO)
+    drums, backing = [], []
+    for p in files:
+        words = re.sub(r'[_\-.()\[\]]+', ' ', p.stem.lower())
+        if BACKING_WORDS.search(words):
+            backing.append(p)
+        elif DRUM_WORDS.search(words):
+            drums.append(p)
+    if len(drums) == 1 and len(backing) == 1:
+        return 'parts', {'drums': drums[0], 'backing': backing[0]}
+    if len(files) == 1:
+        return 'song', files[0]
+    raise SystemExit(f'{src}: expected one song file, or one drum track plus one drumless mix. Found: '
+                     + (', '.join(p.name for p in files) or 'no audio files'))
+
+
 def names(src: Path, artist=None, title=None):
-    t = audio.tags(src)
-    artist = artist or t.get('artist') or src.parent.name
-    title = title or t.get('title') or re.sub(r'^\d+\s*[-.]\s*', '', src.stem)
+    src = Path(src)
+    t = audio.tags(src) if src.is_file() else {}
+    base = re.sub(r'^\d+\s*[-.]\s*', '', src.stem if src.is_file() else src.name)
+    guess_artist, _, guess_title = base.partition(' - ') if ' - ' in base else ('', '', base)
+    artist = artist or t.get('artist') or guess_artist or src.parent.name
+    title = title or t.get('title') or guess_title
     return artist.strip(), title.strip()
 
 
@@ -48,25 +79,51 @@ def safe(s: str) -> str:
 
 
 def stage_master(src: Path, job: Path, log):
+    """master.ogg (timing reference). For a drums + drumless folder, master = their sum and the
+    two parts are converted to inputs/drums.ogg and inputs/backing.ogg."""
+    kind, found = find_parts(src)
     master, info = job / 'master.ogg', job / 'source.json'
-    digest = sha(src)
-    if master.exists() and info.exists() and json.loads(info.read_text())['sha256'] == digest:
-        return master
-    log('Converting the song to master.ogg (the timing reference for everything else)...')
-    audio.to_ogg(src, master)
-    info.write_text(json.dumps({'source': str(src), 'sha256': digest}, indent=2))
-    return master
+    sources = {'song': found} if kind == 'song' else found
+    digest = {k: sha(p) for k, p in sources.items()}
+    provided = None
+    if kind == 'parts':
+        provided = {k: job / 'inputs' / f'{k}.ogg' for k in found}
+        lengths = {k: audio.duration(p) for k, p in found.items()}
+        if abs(lengths['drums'] - lengths['backing']) > 0.05:
+            raise SystemExit(f'Drum track and drumless mix differ in length ({lengths}); they must be aligned.')
+    saved = json.loads(info.read_text()).get('sha256') if info.exists() else None
+    if isinstance(saved, str):                      # older single-file record
+        saved = {'song': saved}
+    if master.exists() and saved == digest and all(p.exists() for p in (provided or {}).values()):
+        return master, provided
+    if kind == 'song':
+        log('Converting the song to master.ogg (the timing reference for everything else)...')
+        audio.to_ogg(found, master)
+    else:
+        log('Found a drum track and a drumless mix: converting both to .ogg and mixing them into master.ogg...')
+        for k, p in found.items():
+            audio.to_ogg(p, provided[k])
+        tmp = master.with_name('master.ogg.part')
+        subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-y', '-i', str(found['drums']), '-i', str(found['backing']),
+                        '-filter_complex', 'amix=inputs=2:normalize=0', '-map_metadata', '-1',
+                        '-c:a', 'libvorbis', '-q:a', '8', '-f', 'ogg', str(tmp)], check=True)
+        tmp.replace(master)
+    info.write_text(json.dumps({'source': {k: str(p) for k, p in sources.items()}, 'sha256': digest}, indent=2))
+    return master, provided
 
 
-def stage_stems(master: Path, job: Path, stems_arg, log):
+def stage_stems(master: Path, job: Path, stems_arg, log, provided=None):
     stems = Path(stems_arg) if stems_arg else job / 'stems'
     if all((stems / f'{n}.ogg').exists() for n in STEM_NAMES):
         return stems
     if stems_arg:
         raise SystemExit(f'--stems folder is missing some of: {", ".join(n + ".ogg" for n in STEM_NAMES)}')
     import mvsep_jobs
-    log('Separating with MVSEP (pass 1: drums/backing, pass 2: kit pieces). This takes a few minutes...')
-    mvsep_jobs.separate(master, stems, log=log)
+    if provided:
+        log('Separating the drum track into kit pieces with MVSEP (one job). This takes a few minutes...')
+    else:
+        log('Separating with MVSEP (pass 1: drums/backing, pass 2: kit pieces). This takes a few minutes...')
+    mvsep_jobs.separate(master, stems, log=log, provided=provided)
     return stems
 
 
@@ -77,11 +134,11 @@ def alignment(master: Path, stems: Path):
 
 def run(src: Path, artist=None, title=None, stems_arg=None, out_root=DTXFILES, log=print):
     artist, title = names(src, artist, title)
-    job = ROOT / 'jobs' / safe(src.stem)
+    job = ROOT / 'jobs' / safe(src.stem if src.is_file() else src.name)
     an = job / 'analysis'
     an.mkdir(parents=True, exist_ok=True)
-    master = stage_master(src, job, log)
-    stems = stage_stems(master, job, stems_arg, log)
+    master, provided = stage_master(src, job, log)
+    stems = stage_stems(master, job, stems_arg, log, provided)
     song_s = audio.duration(master)
 
     log('Detecting hits on each drum stem...')
@@ -154,8 +211,8 @@ def main(argv=None):
     p.add_argument('--stems', help='use an existing folder of stem .ogg files instead of MVSEP')
     p.add_argument('--out-root', type=Path, default=DTXFILES)
     a = p.parse_args(argv)
-    if not a.song.is_file():
-        p.error(f'song not found: {a.song}')
+    if not a.song.exists():
+        p.error(f'not found: {a.song}')
     r = run(a.song, a.artist, a.title, a.stems, a.out_root)
     t, c, d = r['tempo_map'], r['chart'], r['dtx_check']
     print(f"\nDone: {r['song']['artist']} - {r['song']['title']}")
