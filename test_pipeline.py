@@ -248,6 +248,19 @@ class Inputs(unittest.TestCase):
             self.assertEqual(parts['backing'].name, 'no_drums.wav')
             self.assertEqual(build.names(root), ('Refused', 'New Noise'))
 
+    def test_multitrack_stems_folder_mixes_all_non_drum_stems_as_backing(self):
+        import build
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / 'The Sword - Maiden Mother Crone'
+            names = [f'07. Maiden, Mother & Crone_{s}.wav' for s in ('bass', 'drums', 'guitar', 'other', 'piano', 'vocals')]
+            self.make(root, names + ['peaks/07. Maiden, Mother & Crone_drums.wav.reapeaks'])
+            kind, parts = build.find_parts(root)
+            self.assertEqual(kind, 'parts')
+            self.assertEqual(parts['drums'].name, '07. Maiden, Mother & Crone_drums.wav')
+            self.assertEqual(sorted(p.name.split('_')[-1] for p in parts['backing']),
+                             ['bass.wav', 'guitar.wav', 'other.wav', 'piano.wav', 'vocals.wav'])
+            self.assertEqual(build.names(root), ('The Sword', 'Maiden Mother Crone'))
+
     def test_other_naming_and_single_song_folder(self):
         import build
         with tempfile.TemporaryDirectory() as d:

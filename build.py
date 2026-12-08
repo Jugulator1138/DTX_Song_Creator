@@ -39,30 +39,35 @@ def sha(path: Path) -> str:
 
 
 AUDIO = {'.wav', '.flac', '.mp3', '.ogg', '.m4a', '.aif', '.aiff', '.opus'}
-BACKING_WORDS = re.compile(r'(no|without|minus|sans)\s*drums?|drum\s*less|backing|instrumental|accompaniment|\bother\b')
+BACKING_WORDS = re.compile(r'(no|without|minus|sans)\s*drums?|drum\s*less|backing|instrumental|accompaniment')
 DRUM_WORDS = re.compile(r'drums?\b')
 
 
 def find_parts(src: Path):
-    """('song', path) for one song file; ('parts', {'drums','backing'}) for a folder holding a
-    drum track and a drumless mix (any depth; Reaper peak files and archives are ignored)."""
+    """What a song input contains:
+      ('song', path)                                   one full mix
+      ('parts', {'drums': path, 'backing': path})      drum track + drumless mix
+      ('parts', {'drums': path, 'backing': [paths]})   multitrack stems (bass, guitar, vocals...):
+                                                       everything that isn't drums is the backing
+    Folders are searched at any depth; Reaper peak files and archives are ignored."""
     src = Path(src)
     if src.is_file():
         return 'song', src
     files = sorted(p for p in src.rglob('*') if p.is_file() and p.suffix.lower() in AUDIO)
-    drums, backing = [], []
-    for p in files:
-        words = re.sub(r'[_\-.()\[\]]+', ' ', p.stem.lower())
-        if BACKING_WORDS.search(words):
-            backing.append(p)
-        elif DRUM_WORDS.search(words):
-            drums.append(p)
+    words = {p: re.sub(r'[_\-.()\[\],&]+', ' ', p.stem.lower()) for p in files}
+    backing = [p for p in files if BACKING_WORDS.search(words[p])]
+    drums = [p for p in files if p not in backing and DRUM_WORDS.search(words[p])]
+    rest = [p for p in files if p not in drums]
     if len(drums) == 1 and len(backing) == 1:
         return 'parts', {'drums': drums[0], 'backing': backing[0]}
+    if len(drums) == 1 and not backing and len(rest) == 1:
+        return 'parts', {'drums': drums[0], 'backing': rest[0]}          # e.g. drums.wav + other.wav
+    if len(drums) == 1 and not backing and len(rest) >= 2:
+        return 'parts', {'drums': drums[0], 'backing': rest}             # multitrack stems
     if len(files) == 1:
         return 'song', files[0]
-    raise SystemExit(f'{src}: expected one song file, or one drum track plus one drumless mix. Found: '
-                     + (', '.join(p.name for p in files) or 'no audio files'))
+    raise SystemExit(f'{src}: expected one song file, a drum track plus a drumless mix, or a set of '
+                     'stems with one drum track. Found: ' + (', '.join(p.name for p in files) or 'no audio files'))
 
 
 def names(src: Path, artist=None, title=None):
@@ -84,14 +89,20 @@ def stage_master(src: Path, job: Path, log):
     two parts are converted to inputs/drums.ogg and inputs/backing.ogg."""
     kind, found = find_parts(src)
     master, info = job / 'master.ogg', job / 'source.json'
-    sources = {'song': found} if kind == 'song' else found
+    if kind == 'song':
+        sources = {'song': found}
+    else:
+        b = found['backing']
+        stems_in = b if isinstance(b, list) else [b]
+        sources = {'drums': found['drums'], **{f'backing{i + 1}' if isinstance(b, list) else 'backing': p
+                                                for i, p in enumerate(stems_in)}}
     digest = {k: sha(p) for k, p in sources.items()}
     provided = None
     if kind == 'parts':
-        provided = {k: job / 'inputs' / f'{k}.ogg' for k in found}
-        lengths = {k: audio.duration(p) for k, p in found.items()}
-        if abs(lengths['drums'] - lengths['backing']) > 0.05:
-            raise SystemExit(f'Drum track and drumless mix differ in length ({lengths}); they must be aligned.')
+        provided = {k: job / 'inputs' / f'{k}.ogg' for k in ('drums', 'backing')}
+        lengths = {p.name: audio.duration(p) for p in sources.values()}
+        if max(lengths.values()) - min(lengths.values()) > 0.05:
+            raise SystemExit(f'The tracks differ in length ({lengths}); they must start together and be aligned.')
     saved = json.loads(info.read_text()).get('sha256') if info.exists() else None
     if isinstance(saved, str):                      # older single-file record
         saved = {'song': saved}
@@ -101,16 +112,33 @@ def stage_master(src: Path, job: Path, log):
         log('Converting the song to master.ogg (the timing reference for everything else)...')
         audio.to_ogg(found, master)
     else:
-        log('Found a drum track and a drumless mix: converting both to .ogg and mixing them into master.ogg...')
-        for k, p in found.items():
-            audio.to_ogg(p, provided[k])
-        tmp = master.with_name('master.ogg.part')
-        subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-y', '-i', str(found['drums']), '-i', str(found['backing']),
-                        '-filter_complex', 'amix=inputs=2:normalize=0', '-map_metadata', '-1',
-                        '-c:a', 'libvorbis', '-q:a', '8', '-f', 'ogg', str(tmp)], check=True)
-        tmp.replace(master)
+        if len(stems_in) > 1:
+            log(f'Found a drum track and {len(stems_in)} other stems: mixing the other stems into the backing track...')
+        else:
+            log('Found a drum track and a drumless mix: converting both to .ogg...')
+        audio.to_ogg(found['drums'], provided['drums'])
+        mix(stems_in, provided['backing'])
+        log('Mixing everything into master.ogg (the timing reference)...')
+        mix([found['drums'], *stems_in], master)
     info.write_text(json.dumps({'source': {k: str(p) for k, p in sources.items()}, 'sha256': digest}, indent=2))
     return master, provided
+
+
+def mix(paths, out: Path):
+    """Sum aligned tracks sample-for-sample (no level normalisation) into one .ogg."""
+    paths = list(paths)
+    if len(paths) == 1:
+        return audio.to_ogg(paths[0], out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(out.name + '.part')
+    cmd = ['ffmpeg', '-nostdin', '-v', 'error', '-y']
+    for p in paths:
+        cmd += ['-i', str(p)]
+    cmd += ['-filter_complex', f'amix=inputs={len(paths)}:normalize=0:duration=longest', '-map_metadata', '-1',
+            '-c:a', 'libvorbis', '-q:a', '8', '-f', 'ogg', str(tmp)]
+    subprocess.run(cmd, check=True)
+    tmp.replace(out)
+    return out
 
 
 def stage_stems(master: Path, job: Path, stems_arg, log, provided=None):
