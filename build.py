@@ -22,6 +22,7 @@ import chart
 import dtx_out
 import dtx_read
 import grid
+import hats
 import hits
 import midi_out
 from lanes import LANES
@@ -194,6 +195,8 @@ def run(src: Path, artist=None, title=None, stems_arg=None, out_root=DTXFILES, l
         (an / 'bars.json').write_text(json.dumps(barmap, indent=1))
 
     notes, chart_stats = chart.quantize(hs, barmap)
+    notes, chart_stats['hat_fill'] = hats.fill(notes, barmap, stems / 'hh.ogg')
+    chart_stats['notes'] = len(notes)
     (an / 'chart.json').write_text(json.dumps({'stats': chart_stats, 'notes': chart.to_json(notes)}, indent=1))
     mid = midi_out.write(notes, barmap, job / 'drums.mid')
 

@@ -229,6 +229,97 @@ class RealKitSamples(unittest.TestCase):
         self.assertTrue(all(h['lane'] in lane_of[h['stem']] for h in got))
 
 
+class Hats(unittest.TestCase):
+    """Steady hi-hat patterns: hits masked by a simultaneous kick/snare are restored when the
+    hh stem shows a real high-frequency attack there; nothing is invented elsewhere."""
+
+    def test_fills_masked_hats_only_where_hh_stem_has_an_attack(self):
+        import hats
+        sr, bpm, start = 44100, 120.0, 1.0
+        P = 60 / bpm
+        m = simple_map(bpms=(bpm,) * 16, start=start)
+        rng = np.random.default_rng(3)
+        x = np.zeros(int((start + 16 * 4 * P + 2) * sr), np.float32)
+        hat = decay(sr, 0, 0.08, 0.02, noise=True, rng=rng)
+        from scipy.signal import butter, sosfilt
+        hat = sosfilt(butter(4, 7000, 'highpass', fs=sr, output='sos'), hat).astype(np.float32)
+        thump = decay(sr, 180, 0.15, 0.05)                    # snare bleed: low, no highs
+        notes = []
+        for b in m['bars']:
+            for k in range(8):
+                t = b['start'] + k * P / 2
+                q = Fraction(k, 2)
+                in_hat_section = b['n'] <= 10
+                if in_hat_section:
+                    a = int(t * sr); x[a:a + len(hat)] += 0.4 * hat
+                masked = k in (0, 2, 4, 6)                    # hats with a kick/snare: undetected
+                if in_hat_section and not masked:
+                    notes.append({'bar': b['n'], 'q': q, 'lane': 'HH', 'vel': 90, 't_raw': t, 't_chart': t})
+                if k in (2, 6):                               # snare on 2 and 4 everywhere
+                    notes.append({'bar': b['n'], 'q': q, 'lane': 'SD', 'vel': 110, 't_raw': t, 't_chart': t})
+                    if not in_hat_section:
+                        a = int(t * sr); x[a:a + len(thump)] += 0.5 * thump
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / 'hh.ogg'
+            with sf.SoundFile(p, 'w', sr, 1, format='OGG', subtype='VORBIS') as f:
+                for i in range(0, len(x), 32768):
+                    f.write(x[i:i + 32768])
+            out, stats = hats.fill(notes, m, p)
+        hh = {(n['bar'], n['q']) for n in out if n['lane'] in ('HH', 'HHO')}
+        for bar in range(1, 11):                              # every 8th restored in the hat section
+            for k in range(8):
+                self.assertIn((bar, Fraction(k, 2)), hh, f'bar {bar} 8th {k}')
+        self.assertFalse([k for k in hh if k[0] > 10], 'no hats invented where the stem has none')
+        self.assertEqual(stats['filled'], 10 * 4)
+        filled = [n for n in out if n.get('filled')]
+        self.assertTrue(all(abs(n['t_raw'] - n['t_chart']) < 0.01 for n in filled))
+
+    def test_steady_groove_puts_hats_with_kick_and_snare_but_not_in_fills_or_on_crashes(self):
+        """Separation often hands the hat on a snare/kick hit to the snare stem; in a steady
+        8th-note groove the chart keeps the hat there anyway. Fill bars and crash hits don't."""
+        import hats
+        sr, P, start = 44100, 0.5, 1.0
+        m = simple_map(bpms=(120.0,) * 12, start=start)
+        notes = []
+        for b in m['bars']:
+            fill_bar = b['n'] == 6
+            late_fill = b['n'] == 10                          # groove, then toms on beat 4
+            for k in range(8):
+                t, q = b['start'] + k * P / 2, Fraction(k, 2)
+                lanes = []
+                if k in (0, 3, 4):
+                    lanes.append('BD')
+                if k in (2, 6):
+                    lanes.append('SD')
+                if k == 0 and b['n'] in (1, 9):
+                    lanes.append('CY')                       # crash on 1: no hat there
+                if fill_bar:
+                    lanes = ['FT', 'SD'] if k % 2 else ['HT']
+                elif late_fill and k >= 6:
+                    lanes = ['SD', 'FT']
+                elif k not in (0, 2, 3, 4, 6):
+                    lanes.append('HH')                        # detected hats only where nothing else hits
+                for ln in lanes:
+                    notes.append({'bar': b['n'], 'q': q, 'lane': ln, 'vel': 90, 't_raw': t, 't_chart': t})
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / 'hh.ogg'                            # hh stem silent where kick/snare hit
+            silent = np.zeros(int(30 * sr), np.float32) + 1e-5
+            with sf.SoundFile(p, 'w', sr, 1, format='OGG', subtype='VORBIS') as f:
+                for i in range(0, len(silent), 32768):
+                    f.write(silent[i:i + 32768])
+            out, stats = hats.fill(notes, m, p)
+        hh = {(n['bar'], n['q']) for n in out if n['lane'] in ('HH', 'HHO')}
+        for bar in (2, 3, 4, 5, 7, 8, 11):
+            for k in range(8):
+                self.assertIn((bar, Fraction(k, 2)), hh, f'bar {bar} 8th {k}')
+        for k in range(6):                                    # beats 1-3 of the late-fill bar keep hats
+            self.assertIn((10, Fraction(k, 2)), hh, f'bar 10 8th {k}')
+        self.assertNotIn((10, Fraction(3)), hh, 'no hat inside the fill')
+        for bar in (1, 9):
+            self.assertNotIn((bar, Fraction(0)), hh, 'crash on 1 replaces the hat')
+        self.assertFalse([k for k in hh if k[0] == 6], 'no hats added in a tom fill')
+
+
 class Inputs(unittest.TestCase):
     def make(self, root, names):
         for n in names:
